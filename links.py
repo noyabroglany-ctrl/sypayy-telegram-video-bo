@@ -1,28 +1,22 @@
-
 import re
 from urllib.parse import urlparse
 
+URL_PATTERN = re.compile(r"https?://[^\s<>]+")
 
 ALLOWED_DOMAINS = {
-    "youtube.com",
-    "youtu.be",
+    "youtube.com", "youtu.be",
     "tiktok.com",
     "instagram.com",
-    "facebook.com",
-    "fb.watch",
-    "x.com",
-    "twitter.com",
-    "reddit.com",
-    "redd.it",
+    "facebook.com", "fb.watch",
+    "x.com", "twitter.com",
+    "reddit.com", "redd.it",
     "vimeo.com",
     "dailymotion.com",
     "twitch.tv",
-    "pinterest.com",
-    "pin.it",
+    "pinterest.com", "pin.it",
     "snapchat.com",
     "rumble.com",
-    "bilibili.com",
-    "b23.tv",
+    "bilibili.com", "b23.tv",
     "streamable.com",
     "loom.com",
     "ted.com",
@@ -33,44 +27,35 @@ ALLOWED_DOMAINS = {
 }
 
 
-def is_allowed_host(host: str) -> bool:
-    if not host:
+def is_allowed_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return False
+
+        host = (parsed.hostname or "").lower().rstrip(".")
+
+        return any(
+            host == domain or host.endswith("." + domain)
+            for domain in ALLOWED_DOMAINS
+        )
+    except Exception:
         return False
 
-    host = host.lower().rstrip(".")
 
-    return any(
-        host == domain
-        or host.endswith("." + domain)
-        for domain in ALLOWED_DOMAINS
-    )
+def extract_urls(text: str) -> list[str]:
+    if not text:
+        return []
 
-
-def extract_urls(text: str):
-    found = re.findall(
-        r"https?://[^\s<>]+",
-        text or "",
-        flags=re.IGNORECASE,
-    )
-
+    found = URL_PATTERN.findall(text)
     result = []
+    seen = set()
 
     for url in found:
-        url = url.rstrip(".,!?)]}'\"")
+        url = url.rstrip(".,!?;:)]}'\"")
 
-        try:
-            parsed = urlparse(url)
-
-            if parsed.scheme not in {"http", "https"}:
-                continue
-
-            if not is_allowed_host(parsed.hostname):
-                continue
-
-            if url not in result:
-                result.append(url)
-
-        except (ValueError, TypeError):
-            continue
+        if is_allowed_url(url) and url not in seen:
+            seen.add(url)
+            result.append(url)
 
     return result
