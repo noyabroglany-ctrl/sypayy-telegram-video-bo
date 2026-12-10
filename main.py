@@ -1,49 +1,30 @@
-
+import os
+import re
+import uuid
 import asyncio
 import logging
-import os
 import tempfile
+
 from pathlib import Path
 
-from telegram import Update
-from telegram.constants import ChatAction
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
-    ContextTypes,
     MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
     filters,
 )
 
 from links import extract_urls
-from downloader import download_video
+from downloader import get_video_info, download_video
 
-
-# =====================================
-# SETTINGS
-# =====================================
-
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-
-MAX_URLS = 50
-MAX_FILE_SIZE = 1000 * 1024 * 1024
-DOWNLOAD_TIMEOUT = 300
-MAX_CONCURRENT_DOWNLOADS = 2
-
-REQUEST_COOLDOWN = 10
-
-DOWNLOAD_SEMAPHORE = asyncio.Semaphore(
-    MAX_CONCURRENT_DOWNLOADS
-)
-
-USER_TASKS = {}
-USER_LAST_REQUEST = {}
-
-
-# =====================================
-# LOGGING
-# =====================================
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -52,326 +33,273 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
+BOT_TOKEN = os.getenv("BOT_TOKEN")
 
-# =====================================
-# START
-# =====================================
+MAX_URLS = 50
+DOWNLOAD_SEMAPHORE = asyncio.Semaphore(2)
+
+# Wideo salgylaryny düwmeler bilen baglanyşdyrmak üçin.
+VIDEO_CACHE = {}
+
+
+def format_duration(seconds):
+    if not seconds:
+        return "Näbelli"
+
+    seconds = int(seconds)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+    return f"{minutes:02d}:{seconds:02d}"
+
 
 async def start(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
-    await update.effective_message.reply_text(
-        "Salam! Wideo ýükleýji bot taýýar.\n\n"
+    await update.message.reply_text(
+        "Salam! Wideo salgysyny iber.\n\n"
         "Goldanylýan platformalar:\n"
-        "• YouTube\n"
-        "• TikTok\n"
-        "• Instagram\n"
-        "• Facebook\n"
-        "• X / Twitter\n"
-        "• Reddit\n"
-        "• Vimeo\n"
-        "• Dailymotion\n"
-        "• Twitch\n"
-        "• Pinterest\n"
-        "• Snapchat\n"
-        "• Rumble\n"
-        "• Bilibili\n"
-        "• Beýleki goldanylýan saýtlaryň käbiri\n\n"
-        "Wideo salgysyny iber.\n\n"
-        f"Bir habarda iň köp {MAX_URLS} salgy.\n"
-        "/help — kömek\n"
-        "/cancel — ýüklemäni ýatyrmak\n\n"
-        "Diňe köpçülige açyk we ýüklemäge "
-        "rugsat berlen wideolary ulan."
+        "YouTube, TikTok, Instagram, Facebook, "
+        "X, Reddit, Vimeo we beýlekiler.\n\n"
+        "YouTube salgysynda ilki wideo maglumatlary "
+        "we saýlaw düwmeleri görkeziler."
     )
 
-
-# =====================================
-# HELP
-# =====================================
 
 async def help_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
-    await update.effective_message.reply_text(
-        "BOTYŇ ULANYLYŞY\n\n"
-        "1. Goldanylýan saýtdan wideo salgysyny iber.\n"
-        "2. Bot birnäçe ýükleme usulyny synap görer.\n"
-        "3. Wideo Telegram arkaly iberiler.\n\n"
-        "Çäkler:\n"
-        f"• Bir habarda iň köp {MAX_URLS} salgy.\n"
-        "• Bir faýl üçin iň köp 45 MB.\n"
-        "• Ýükleme wagty iň köp 300 sekunt.\n"
-        "• Bir wagtda iň köp 2 ýükleme.\n\n"
-        "/cancel — häzirki nobaty ýatyrmak."
+    await update.message.reply_text(
+        "Ulanylyşy:\n"
+        "1. Wideo salgysyny iber.\n"
+        "2. Wideo maglumatlaryna garaş.\n"
+        "3. Video ýa-da MP3 düwmesine bas.\n\n"
+        "Bir habarda 50-e çenli salgyny iberip bolýar.\n"
+        "Ýükleme mümkinçiligi platformanyň rugsatlaryna "
+        "we serweriň elýeterliligine baglydyr."
     )
 
 
-# =====================================
-# CANCEL
-# =====================================
-
-async def cancel(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    user_id = update.effective_user.id
-    task = USER_TASKS.get(user_id)
-
-    if task and not task.done():
-        task.cancel()
-
-        await update.effective_message.reply_text(
-            "Ýükleme nobaty ýatyryldy."
-        )
-    else:
-        await update.effective_message.reply_text(
-            "Häzirki wagtda işjeň ýükleme ýok."
-        )
-
-
-# =====================================
-# SEND VIDEO WITH DOCUMENT FALLBACK
-# =====================================
-
-async def send_downloaded_file(
-    message,
-    video: Path,
-    index: int,
-    total: int,
-):
-    try:
-        with video.open("rb") as file:
-            await message.reply_video(
-                video=file,
-                caption=f"Taýýar: {index}/{total}",
-                read_timeout=120,
-                write_timeout=120,
-                connect_timeout=30,
-            )
-
-        return
-
-    except TelegramError as error:
-        logger.warning(
-            "Telegram video upload failed: %s",
-            error,
-        )
-
-    # Video hökmünde ibermek başa barmasa,
-    # faýl görnüşinde ibermegi syna.
-
-    with video.open("rb") as file:
-        await message.reply_document(
-            document=file,
-            filename=video.name,
-            caption=f"Taýýar (faýl): {index}/{total}",
-            read_timeout=120,
-            write_timeout=120,
-            connect_timeout=30,
-        )
-
-
-# =====================================
-# PROCESS VIDEO
-# =====================================
-
-async def process_url(
+async def show_preview(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     url: str,
-    index: int,
-    total: int,
 ):
     message = update.effective_message
 
-    await message.reply_text(
-        f"({index}/{total}) Wideo ýüklenýär. "
-        "Birnäçe usul synalyp bilner..."
+    status = await message.reply_text(
+        "Wideo maglumatlary alynýar..."
+    )
+
+    try:
+        info = await asyncio.to_thread(get_video_info, url)
+
+        key = uuid.uuid4().hex[:12]
+        VIDEO_CACHE[key] = url
+
+        # Keşiň çäksiz ulalmagynyň öňüni al.
+        while len(VIDEO_CACHE) > 500:
+            VIDEO_CACHE.pop(next(iter(VIDEO_CACHE)))
+
+        title = info["title"]
+        duration = format_duration(info["duration"])
+
+        caption = (
+            f"🎬 {title}\n\n"
+            f"⏱ Dowamlylygy: {duration}\n"
+            f"Platforma: wideo çeşmesi"
+        )
+
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "🎬 Video",
+                    callback_data=f"dl:v:{key}",
+                ),
+                InlineKeyboardButton(
+                    "🎵 MP3",
+                    callback_data=f"dl:a:{key}",
+                ),
+            ]
+        ])
+
+        thumbnail = info.get("thumbnail")
+
+        try:
+            if thumbnail:
+                await status.delete()
+                await message.reply_photo(
+                    photo=thumbnail,
+                    caption=caption,
+                    reply_markup=keyboard,
+                )
+            else:
+                await status.edit_text(
+                    caption,
+                    reply_markup=keyboard,
+                )
+        except TelegramError:
+            await status.edit_text(
+                caption,
+                reply_markup=keyboard,
+            )
+
+    except Exception as error:
+        logger.warning(
+            "Video information failed: %s",
+            error,
+        )
+
+        await status.edit_text(
+            "Wideo maglumatlaryny alyp bolmady.\n\n"
+            "Sebäbi: maglumat çeşmesi jogap bermedi "
+            "ýa-da platforma bu islegi kabul etmedi."
+        )
+
+
+async def download_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    query = update.callback_query
+    await query.answer()
+
+    try:
+        _, _, media_type, key = query.data.split(":")
+    except (ValueError, AttributeError):
+        await query.message.reply_text(
+            "Düwmäniň maglumatlary nädogry."
+        )
+        return
+
+    url = VIDEO_CACHE.get(key)
+
+    if not url:
+        await query.message.reply_text(
+            "Bu salgynyň wagty geçdi. Salgyny täzeden iber."
+        )
+        return
+
+    media_name = "Video" if media_type == "v" else "MP3"
+
+    status = await query.message.reply_text(
+        f"{media_name} ýüklenýär. Garaş..."
     )
 
     try:
         async with DOWNLOAD_SEMAPHORE:
-
-            with tempfile.TemporaryDirectory(
-                prefix="video_bot_"
-            ) as temp_dir:
-
-                video = await download_video(
-                    url=url,
-                    folder=temp_dir,
-                    max_file_size=MAX_FILE_SIZE,
-                    timeout=DOWNLOAD_TIMEOUT,
+            with tempfile.TemporaryDirectory() as folder:
+                file_path = await asyncio.to_thread(
+                    download_video,
+                    url,
+                    folder,
+                    "video" if media_type == "v" else "audio",
                 )
 
-                await context.bot.send_chat_action(
-                    chat_id=message.chat_id,
-                    action=ChatAction.UPLOAD_VIDEO,
+                file_size = os.path.getsize(file_path)
+
+                if file_size > 45 * 1024 * 1024:
+                    raise RuntimeError(
+                        "Faýl 45 MB çäginden uly."
+                    )
+
+                await status.edit_text(
+                    f"{media_name} taýýar. Telegram-a iberilýär..."
                 )
 
-                await send_downloaded_file(
-                    message=message,
-                    video=video,
-                    index=index,
-                    total=total,
-                )
+                with open(file_path, "rb") as file:
+                    try:
+                        if media_type == "v":
+                            await query.message.reply_video(
+                                video=file,
+                                read_timeout=180,
+                                write_timeout=180,
+                                connect_timeout=30,
+                            )
+                        else:
+                            await query.message.reply_audio(
+                                audio=file,
+                                read_timeout=180,
+                                write_timeout=180,
+                                connect_timeout=30,
+                            )
 
-    except asyncio.CancelledError:
-        raise
+                    except TelegramError:
+                        file.seek(0)
+
+                        await query.message.reply_document(
+                            document=file,
+                            read_timeout=180,
+                            write_timeout=180,
+                            connect_timeout=30,
+                        )
+
+        await status.delete()
 
     except Exception as error:
         logger.warning(
-            "Video processing failed: %s",
+            "Video download failed: %s",
             error,
         )
 
-        await message.reply_text(
-            f"({index}/{total}) Wideo iberilip bilinmedi.\n"
-            "Ähli ýükleme usullary synaldy, emma netije "
-            "bolmady. Salgy elýetersiz ýa-da platforma "
-            "tarapyndan çäklendirilen bolup biler."
-        )
+        error_text = str(error).lower()
 
-
-# =====================================
-# DOWNLOAD QUEUE
-# =====================================
-
-async def run_queue(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    urls: list,
-    user_id: int,
-):
-    message = update.effective_message
-    total = len(urls)
-
-    try:
-        await message.reply_text(
-            f"{total} sany salgy kabul edildi. "
-            "Ýükleme başlaýar."
-        )
-
-        for index, url in enumerate(urls, start=1):
-            await process_url(
-                update=update,
-                context=context,
-                url=url,
-                index=index,
-                total=total,
+        if "sign in to confirm" in error_text:
+            message = (
+                "YouTube bu awtomatlaşdyrylan islegi kabul etmedi. "
+                "Bu wideo häzir ýüklenip bilinmedi."
+            )
+        elif "ffmpeg" in error_text:
+            message = (
+                "MP3 taýýarlamak üçin FFmpeg tapylmady. "
+                "Railway Dockerfile sazlamasyny barla."
+            )
+        else:
+            message = (
+                "Ýükleme şowsuz boldy.\n"
+                "Railway Logs bölüminden doly sebäbini barla."
             )
 
-        await message.reply_text(
-            "Nobatdaky wideolaryň işlenişi tamamlandy."
-        )
+        await status.edit_text(message)
 
-    except asyncio.CancelledError:
-        try:
-            await message.reply_text(
-                "Ýükleme nobaty ýatyryldy."
-            )
-        except Exception:
-            pass
-
-    except Exception:
-        logger.exception("Queue error")
-
-        try:
-            await message.reply_text(
-                "Iş wagtynda näsazlyk ýüze çykdy."
-            )
-        except Exception:
-            pass
-
-    finally:
-        USER_TASKS.pop(user_id, None)
-
-
-# =====================================
-# MESSAGE HANDLER
-# =====================================
 
 async def handle_message(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
-    message = update.effective_message
-    user_id = update.effective_user.id
-
-    if not message or not message.text:
-        return
-
-    urls = extract_urls(message.text)
+    text = update.effective_message.text or ""
+    urls = extract_urls(text)
 
     if not urls:
-        await message.reply_text(
-            "Goldanylýan platformadan wideo salgysyny iber."
+        await update.effective_message.reply_text(
+            "Goldanylýan platformanyň wideo salgysyny iber."
         )
         return
 
     if len(urls) > MAX_URLS:
-        await message.reply_text(
-            f"Bir habarda iň köp {MAX_URLS} "
-            "salgy iberip bilersiň."
+        await update.effective_message.reply_text(
+            "Bir gezekde iň köp 50 sany salgy iberip bolýar."
         )
-        return
+        urls = urls[:MAX_URLS]
 
-    previous = USER_TASKS.get(user_id)
+    for url in urls:
+        await show_preview(update, context, url)
 
-    if previous and not previous.done():
-        await message.reply_text(
-            "Seniň öňki ýükleme nobatyň dowam edýär. "
-            "/cancel bilen ony ýatyryp bilersiň."
-        )
-        return
-
-    loop = asyncio.get_running_loop()
-    now = loop.time()
-
-    last_request = USER_LAST_REQUEST.get(
-        user_id,
-        0,
-    )
-
-    if now - last_request < REQUEST_COOLDOWN:
-        await message.reply_text(
-            "Täze nobat başlamazdan öň biraz garaş."
-        )
-        return
-
-    USER_LAST_REQUEST[user_id] = now
-
-    task = asyncio.create_task(
-        run_queue(
-            update=update,
-            context=context,
-            urls=urls,
-            user_id=user_id,
-        )
-    )
-
-    USER_TASKS[user_id] = task
-
-
-# =====================================
-# ERROR HANDLER
-# =====================================
 
 async def error_handler(
     update: object,
     context: ContextTypes.DEFAULT_TYPE,
 ):
-    logger.error(
-        "Telegram error: %s",
-        context.error,
+    logger.exception(
+        "Telegram bot error:",
+        exc_info=context.error,
     )
 
-
-# =====================================
-# MAIN
-# =====================================
 
 def main():
     if not BOT_TOKEN:
@@ -382,7 +310,6 @@ def main():
     application = (
         Application.builder()
         .token(BOT_TOKEN)
-        .concurrent_updates(16)
         .build()
     )
 
@@ -395,7 +322,10 @@ def main():
     )
 
     application.add_handler(
-        CommandHandler("cancel", cancel)
+        CallbackQueryHandler(
+            download_callback,
+            pattern=r"^dl:[va]:",
+        )
     )
 
     application.add_handler(
@@ -405,13 +335,9 @@ def main():
         )
     )
 
-    application.add_error_handler(
-        error_handler
-    )
+    application.add_error_handler(error_handler)
 
-    logger.info(
-        "Multi-strategy video bot starting..."
-    )
+    logger.info("Telegram video bot started.")
 
     application.run_polling(
         drop_pending_updates=True
