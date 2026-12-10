@@ -1,172 +1,98 @@
-
-import asyncio
-import logging
+import os
+import glob
 from pathlib import Path
 
-logger = logging.getLogger(__name__)
-
-FORMATS = [
-    "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
-    "b[height<=720][ext=mp4]/b[height<=720]/b",
-    "b[ext=mp4]/b",
-    "b",
-]
-
-VIDEO_EXTENSIONS = {
-    ".mp4",
-    ".mkv",
-    ".webm",
-    ".mov",
-}
+import yt_dlp
 
 
-async def _run_attempt(
+MAX_FILE_SIZE = 45 * 1024 * 1024
+
+
+def get_video_info(url: str) -> dict:
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 25,
+        "extractor_retries": 2,
+    }
+
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    if not info:
+        raise RuntimeError("Wideo maglumatlary tapylmady.")
+
+    return {
+        "title": info.get("title") or "Wideo",
+        "thumbnail": info.get("thumbnail"),
+        "duration": info.get("duration"),
+        "webpage_url": info.get("webpage_url") or url,
+    }
+
+
+def download_video(
     url: str,
-    folder: Path,
-    format_selector: str,
-    timeout: int,
-    max_size_mb: int,
-):
-    folder.mkdir(parents=True, exist_ok=True)
+    folder: str,
+    media_type: str = "video",
+) -> str:
 
-    output_template = str(
-        folder / "%(id)s.%(ext)s"
-    )
+    output_template = os.path.join(folder, "%(title).80s.%(ext)s")
 
-    command = [
-        "yt-dlp",
-        "--no-warnings",
-        "--no-playlist",
-        "--no-progress",
-        "--restrict-filenames",
-        "--socket-timeout", "25",
-        "--retries", "3",
-        "--fragment-retries", "3",
-        "--extractor-retries", "3",
-        "--file-access-retries", "3",
-        "--concurrent-fragments", "2",
-        "--max-filesize", f"{max_size_mb}M",
-        "-f", format_selector,
-        "--merge-output-format", "mp4",
-        "-o", output_template,
-        url,
-    ]
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 25,
+        "retries": 3,
+        "fragment_retries": 3,
+        "extractor_retries": 2,
+        "outtmpl": output_template,
+        "max_filesize": 45 * 1024 * 1024,
+    }
 
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    if media_type == "audio":
+        options.update({
+            "format": "bestaudio/best",
+            "postprocessors": [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }],
+        })
+    else:
+        options.update({
+            "format": (
+                "best[ext=mp4]/"
+                "best"
+            ),
+            "merge_output_format": "mp4",
+        })
 
-    try:
-        stdout, stderr = await asyncio.wait_for(
-            process.communicate(),
-            timeout=timeout,
-        )
-
-    except asyncio.TimeoutError:
-        process.kill()
-        await process.wait()
-        raise RuntimeError("Download attempt timeout")
-
-    except asyncio.CancelledError:
-        process.kill()
-        await process.wait()
-        raise
-
-    if process.returncode != 0:
-        error = stderr.decode(
-            "utf-8",
-            errors="replace",
-        )[-1200:]
-
-        raise RuntimeError(
-            error or "Download attempt failed"
-        )
+    with yt_dlp.YoutubeDL(options) as ydl:
+        ydl.download([url])
 
     files = [
-        path for path in folder.iterdir()
-        if path.is_file()
-        and path.suffix.lower() in VIDEO_EXTENSIONS
+        path for path in glob.glob(os.path.join(folder, "*"))
+        if os.path.isfile(path)
+        and not path.endswith((".jpg", ".png", ".webp", ".part"))
     ]
 
     if not files:
-        raise RuntimeError("Downloaded video not found")
+        raise RuntimeError("Ýüklenen faýl tapylmady.")
 
-    video = max(
-        files,
-        key=lambda path: path.stat().st_mtime,
-    )
+    files.sort(key=os.path.getmtime, reverse=True)
+    result = files[0]
 
-    if video.stat().st_size <= 0:
-        raise RuntimeError("Downloaded file is empty")
+    size = os.path.getsize(result)
 
-    if video.stat().st_size > max_size_mb * 1024 * 1024:
-        raise RuntimeError("Video exceeds size limit")
+    if size == 0:
+        raise RuntimeError("Ýüklenen faýl boş.")
 
-    return video
-
-
-async def download_video(
-    url: str,
-    folder: str,
-    max_file_size: int = 45 * 1024 * 1024,
-    timeout: int = 300,
-):
-    base_folder = Path(folder)
-    base_folder.mkdir(parents=True, exist_ok=True)
-
-    max_size_mb = max(
-        1,
-        max_file_size // (1024 * 1024),
-    )
-
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    errors = []
-
-    for index, format_selector in enumerate(
-        FORMATS,
-        start=1,
-    ):
-        remaining = deadline - loop.time()
-
-        if remaining <= 0:
-            break
-
-        attempt_folder = (
-            base_folder / f"attempt_{index}"
+    if size > MAX_FILE_SIZE:
+        Path(result).unlink(missing_ok=True)
+        raise RuntimeError(
+            "Faýl Telegram üçin bellenen 45 MB çäginden uly."
         )
 
-        try:
-            logger.info(
-                "Download strategy %s/%s",
-                index,
-                len(FORMATS),
-            )
-
-            video = await _run_attempt(
-                url=url,
-                folder=attempt_folder,
-                format_selector=format_selector,
-                timeout=min(120, max(1, int(remaining))),
-                max_size_mb=max_size_mb,
-            )
-
-            return video
-
-        except asyncio.CancelledError:
-            raise
-
-        except Exception as error:
-            logger.warning(
-                "Download strategy %s failed: %s",
-                index,
-                error,
-            )
-
-            errors.append(str(error))
-
-    raise RuntimeError(
-        "Ähli ýükleme usullary şowsuz boldy."
-    )
+    return result
